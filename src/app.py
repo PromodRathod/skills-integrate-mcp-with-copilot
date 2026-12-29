@@ -5,11 +5,13 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+import json
 import os
 from pathlib import Path
+import secrets
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +20,30 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+# Simple in-memory sessions. Teacher credentials are loaded from JSON.
+active_tokens = set()
+teachers_path = current_dir / "teachers.json"
+
+
+def load_teachers():
+    try:
+        with teachers_path.open("r", encoding="utf-8") as file:
+            teachers = json.load(file)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Unable to load teacher credentials: {exc}") from exc
+
+    if not isinstance(teachers, dict):
+        raise RuntimeError("Teacher credentials must be a JSON object")
+    return teachers
+
+
+def require_admin(x_auth_token: str | None = Header(default=None)):
+    if x_auth_token not in active_tokens:
+        raise HTTPException(
+            status_code=401,
+            detail="Administrator authentication required",
+        )
 
 # In-memory activity database
 activities = {
@@ -88,9 +114,38 @@ def get_activities():
     return activities
 
 
+@app.post("/login")
+def login(credentials: dict):
+    username = credentials.get("username")
+    password = credentials.get("password")
+    teachers = load_teachers()
+
+    if username not in teachers or not secrets.compare_digest(
+        str(teachers[username]),
+        str(password),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = secrets.token_urlsafe(32)
+    active_tokens.add(token)
+    return {"token": token, "username": username}
+
+
+@app.post("/logout")
+def logout(x_auth_token: str | None = Header(default=None)):
+    active_tokens.discard(x_auth_token)
+    return {"message": "Logged out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None),
+):
     """Sign up a student for an activity"""
+    require_admin(x_auth_token)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +166,14 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None),
+):
     """Unregister a student from an activity"""
+    require_admin(x_auth_token)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
